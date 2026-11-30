@@ -3,8 +3,10 @@ window.__ModuleLoader__.load({
   id: 'dsh-clean-archived-sessions',
   factory(require) {
     const React = require('react')
+    const { IconArchiveOutlineMedium } = require('@deepseek-ai/dsh-client-ui-primitives')
     const h = React.createElement
     const NS = 'cleanArchivedSessions'
+    const SECTION_ID = 'clean-archived-sessions'
     const LIST_ROUTE = 'clean-archived-sessions/list'
     const DELETE_ROUTE = 'clean-archived-sessions/delete'
     /** Delay before a changed session count refetches the lists. */
@@ -628,9 +630,14 @@ window.__ModuleLoader__.load({
           }
         }
 
+        ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
+          name: 'settings.section.icon',
+          id: SECTION_ID,
+        }, ({ size }) => h(IconArchiveOutlineMedium, { size })))
+
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
-          id: 'clean-archived-sessions',
+          id: SECTION_ID,
           order: 25,
           label: () => t('title'),
           locale: NS,

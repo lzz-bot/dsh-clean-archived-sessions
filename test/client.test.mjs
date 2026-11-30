@@ -4,12 +4,12 @@ import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+function ArchiveIcon() {}
 
 function mount(initial, locale = 'en') {
   let stateOverrides = []
-  let component
-  let injected
   let messages
+  const slots = new Map()
   const react = {
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
     useState(value) {
@@ -26,20 +26,25 @@ function mount(initial, locale = 'en') {
     locale: { register: (_, dictionary) => { messages = dictionary }, bind: () => t },
     slots: {
       inject: (_, callback) => callback(),
-      register(options, page) { component = page; injected = options.inject() },
+      register(options, component) { slots.set(options.name, { options, component }) },
     },
   }
-  runInNewContext(source, { window: { __ModuleLoader__: { load: ({ factory }) => factory(() => react).apply(ctx) } } })
+  const modules = {
+    react,
+    '@deepseek-ai/dsh-client-ui-primitives': { IconArchiveOutlineMedium: ArchiveIcon },
+  }
+  runInNewContext(source, { window: { __ModuleLoader__: { load: ({ factory }) => factory(id => modules[id]).apply(ctx) } } })
   const render = (view, props, ...state) => {
     stateOverrides = state
     return view(props)
   }
-  const page = render(component, {
-    ...injected, t,
+  const section = slots.get('settings.section')
+  const page = render(section.component, {
+    ...section.options.inject(), t,
     useWorkspaces: selector => selector({ archivedSessionIds: initial.items.map(item => item.sessionId) }),
     useSessions: selector => selector({ byId: {}, ids: [] }),
   })
-  return { t, page, render }
+  return { t, page, render, slots }
 }
 
 function* elements(node) {
@@ -53,6 +58,15 @@ function* elements(node) {
 
 const initial = overrides => ({ phase: 'ready', loaded: true, items: [], blank: [], orphans: [], pending: [], ...overrides })
 const button = (dom, caption) => [...elements(dom)].find(node => node.type === 'button' && node.children.includes(caption))
+
+test('the cleanup entry renders the shared archive icon at the size set by Settings', () => {
+  const { slots } = mount(initial({}))
+  const icon = slots.get('settings.section.icon')
+  assert.equal(icon.options.id, slots.get('settings.section').options.id)
+  const graphic = icon.component({ size: 16 })
+  assert.equal(graphic.type, ArchiveIcon)
+  assert.equal(graphic.props.size, 16)
+})
 
 test('a pending bulk confirmation cannot submit while busy or for a changed candidate set', () => {
   const items = [{ sessionId: 'first', live: false }, { sessionId: 'second', live: false }]
