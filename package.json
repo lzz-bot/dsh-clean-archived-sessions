@@ -1,6 +1,6 @@
 {
   "name": "dsh-clean-archived-sessions",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Clean up archived, empty, and orphaned sessions by permanently deleting them.",
   "license": "MIT",
   "repository": {
@@ -19,7 +19,7 @@
   ],
   "type": "module",
   "scripts": {
-    "test": "node --test test/"
+    "test": "node --test"
   },
   "engines": {
     "dsh": "^0.2.3-alpha.2"
@@ -32,6 +32,7 @@
   },
   "files": [
     "index.js",
+    "trash.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

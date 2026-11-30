@@ -1,19 +1,21 @@
-// Host-half behavior tests with mocked DSH services: `node --test test/`.
+// Host-half behavior tests with mocked DSH services.
 import assert from 'node:assert/strict'
-import { access, chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, beforeEach, test } from 'node:test'
 import { apply, inject, name } from '../index.js'
+import { openTrash, stageTransaction } from '../trash.js'
 
 const roots = []
 after(async () => { await Promise.all(roots.map(root => rm(root, { recursive: true, force: true }))) })
 
 /** Build a temporary DSH home plus mocked services, and apply the plugin to it. */
 async function setup({ cache = {}, schedules = [], config = () => ({}) } = {}) {
-  const home = await mkdtemp(join(tmpdir(), 'clean-archived-sessions-'))
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'clean-archived-sessions-')))
   roots.push(home)
-  const project = join(home, 'sessions', '--proj--')
+  const sessionsRoot = join(home, 'sessions')
+  const project = join(sessionsRoot, '--proj--')
   const cacheDir = join(home, 'storages', 'session_projcache', 'sessions')
   await mkdir(cacheDir, { recursive: true })
   const sessions = {
@@ -29,39 +31,66 @@ async function setup({ cache = {}, schedules = [], config = () => ({}) } = {}) {
     normal: { events: [{ type: 'turn/start' }] },
     busy: { events: [], locked: true },
   }
-  for (const [id, session] of Object.entries(sessions)) {
-    await mkdir(join(project, id), { recursive: true })
-    await writeFile(join(project, id, 'session.v4.jsonl.zstd'), 'x')
-    await writeFile(join(cacheDir, `${id}.json`), '{}')
+  async function addSession(id, session, directory = id) {
+    session.location = join(project, directory, 'session.v4.jsonl.zstd')
+    await mkdir(join(project, directory), { recursive: true })
+    await writeFile(session.location, 'x')
+    if (/^[A-Za-z0-9_-]+$/.test(id)) await writeFile(join(cacheDir, `${id}.json`), '{}')
     session.header = { id, createdAt: Date.now(), cwd: '/work', isSeeded: false, ...session.header }
+    sessions[id] = session
   }
-  const removed = new Set()
+  for (const [id, session] of Object.entries(sessions)) await addSession(id, session)
+  const fileExists = path => access(path).then(() => true, () => false)
   const calls = []
   const state = { archived: ['archivedRoot', 'busy'], schedules: [...schedules], onLock: undefined }
+  const workspaceIds = new Set(['blank', 'scheduledBlank', 'staleBlank', 'normal'])
   const workspace = {
+    id: 'workspace-fixture',
     path: '/work',
-    get sessionIds() { return ['blank', 'scheduledBlank', 'staleBlank', 'normal'].filter(id => !removed.has(id)) },
-    detachSession: async (id) => { calls.push(['detach', id]) },
+    get sessionIds() { return state.hideWorkspaceMembers ? [] : [...workspaceIds] },
+    detachSession: async (id) => { calls.push(['detach', id]); workspaceIds.delete(id) },
   }
   const routes = new Map()
+  const listeners = new Map()
+  const effects = []
+  let workspaceTail = Promise.resolve()
+  const snapshot = async id => {
+    const session = sessions[id]
+    if (session === undefined || session.unreadable || !await fileExists(session.location)) return undefined
+    return { header: session.header, sizeBytes: 1, location: { kind: 'jsonl', path: session.location } }
+  }
   const ctx = {
     webServer: { register: (route) => { routes.set(route.path, route); return () => routes.delete(route.path) } },
     workspaceRegistry: {
       get archivedSessionIds() { return state.archived },
       pinnedSessionIds: [],
       list: () => [workspace],
-      unarchiveSession: async (id) => { calls.push(['unarchive', id]); state.archived = state.archived.filter(x => x !== id) },
+      unarchiveSession(id) {
+        const operation = workspaceTail.then(async () => {
+          if (!state.archived.includes(id)) return
+          const hooks = [...listeners.get('workspace/session-unarchiving') ?? []]
+          await Promise.all(hooks.map(hook => hook({ sessionId: id })))
+          await state.onUnarchive?.(id)
+          calls.push(['unarchive', id])
+          state.archived = state.archived.filter(x => x !== id)
+        })
+        workspaceTail = operation.catch(() => {})
+        return operation
+      },
       unpinSession: async () => {},
     },
     sessionPersistence: {
-      list: async () => Object.entries(sessions).filter(([id]) => !removed.has(id)).map(([id, session]) => ({
-        header: session.header, sizeBytes: 1, location: { kind: 'jsonl', path: join(project, id, 'session.v4.jsonl.zstd') },
-      })),
+      config: { root: sessionsRoot },
+      hasStoredJsonl: id => sessions[id] === undefined ? false : fileExists(sessions[id].location),
+      stat: snapshot,
+      list: async () => (await Promise.all(Object.keys(sessions).map(snapshot))).filter(Boolean),
       open: async (id, mode) => {
+        if (!await snapshot(id)) throw Object.assign(new Error('unreadable'), { name: 'SessionPersistenceCorruptionError' })
         if (mode === 'write' && sessions[id].locked) throw Object.assign(new Error('owned'), { name: 'SessionAlreadyOwnedError' })
         calls.push(['open', id, mode])
-        if (mode === 'write') state.onLock?.(id)
-        return { id, read: async () => ({ events: sessions[id].events }), close: async () => { calls.push(['close', id, mode]) } }
+        if (mode === 'write') await state.onLock?.(id)
+        return { id, inheritedEventCount: sessions[id].inheritedEventCount ?? 0,
+          read: async () => ({ events: sessions[id].events }), close: async () => { calls.push(['close', id, mode]) } }
       },
     },
     get: (key) => {
@@ -70,18 +99,38 @@ async function setup({ cache = {}, schedules = [], config = () => ({}) } = {}) {
       }
       if (key === 'schedule') {
         return {
-          catalog: async () => state.schedules,
-          edit: async ({ id }) => { calls.push(['schedule-delete', id]); state.schedules = state.schedules.filter(entry => entry.id !== id); return { id, deleted: true } },
+          catalog: async () => {
+            await state.onScheduleCatalog?.()
+            return [...state.schedules]
+          },
+          edit: async ({ id, expectedUpdatedAt }) => {
+            await state.onScheduleEdit?.(id)
+            const existing = state.schedules.find(entry => entry.id === id)
+            if (existing === undefined) return { id, code: 'schedule_not_found' }
+            if (expectedUpdatedAt !== (existing.updatedAt ?? null)) return { id, code: 'schedule_conflict' }
+            calls.push(['schedule-delete', id])
+            state.schedules = state.schedules.filter(entry => entry.id !== id)
+            return { id, deleted: true }
+          },
         }
       }
       return undefined
     },
-    waterfall: async () => [],
+    waterfall: async (_, { sessionId }) => await state.onActivity?.(sessionId) ?? [],
     emit: (...args) => { calls.push(['emit', ...args]) },
-    effect: fn => fn(),
+    on(name, listener) {
+      if (!listeners.has(name)) listeners.set(name, new Set())
+      listeners.get(name).add(listener)
+      return () => listeners.get(name).delete(listener)
+    },
+    effect(fn) {
+      const disposers = [...fn()].reverse()
+      effects.push(async () => { for (const dispose of disposers) await dispose() })
+    },
     logger: { debug() {}, info() {}, warn() {} },
   }
-  apply(ctx, config(home))
+  const start = () => apply(ctx, config(home))
+  start()
 
   async function call(path, method, body, principal = 'owner') {
     const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
@@ -94,16 +143,12 @@ async function setup({ cache = {}, schedules = [], config = () => ({}) } = {}) {
     await routes.get(path).handler(req, res, { principal: { kind: principal } })
     return res
   }
-  const remove = async (id) => {
-    const res = await call('/clean-archived-sessions/delete', 'POST', { sessionId: id })
-    if (res.status === 200) {
-      removed.add(id)
-      for (const [child, session] of Object.entries(sessions)) if (session.header.parentSession === id) removed.add(child)
-    }
-    return res
-  }
-  const exists = id => access(join(project, id)).then(() => true, () => false)
-  return { home, cacheDir, sessions, routes, calls, state, call, remove, exists }
+  const remove = (sessionId, transactionId) => call('/clean-archived-sessions/delete', 'POST', { sessionId, transactionId })
+  const list = () => call('/clean-archived-sessions/list', 'GET')
+  const exists = id => fileExists(sessions[id].location)
+  const stop = () => effects.pop()()
+  return { home, sessionsRoot, project, cacheDir, sessions, routes, calls, state, call, remove, exists, list,
+    addSession, start, stop, unarchive: id => ctx.workspaceRegistry.unarchiveSession(id) }
 }
 
 let env
@@ -232,7 +277,7 @@ test('refuses a trashDir that contains the sessions root', async () => {
   assert.ok((await readdir(ancestor.home)).includes('sessions'))
 })
 
-test('claims an empty trashDir and sweeps only staged leftovers', async () => {
+test('keeps old and unrelated directories that have no committed manifest', async () => {
   const trash = join(env.home, 'trash', 'clean-archived-sessions')
   assert.equal((await env.remove('blank')).status, 200)
   assert.ok((await readdir(trash)).includes('.dsh-clean-archived-sessions'))
@@ -241,8 +286,7 @@ test('claims an empty trashDir and sweeps only staged leftovers', async () => {
   await mkdir(join(trash, recent))
   await writeFile(join(trash, 'unrelated.txt'), 'kept')
   assert.equal((await env.remove('orphan')).status, 200)
-  // Old leftovers go; a directory another process may still be handling stays.
-  assert.deepEqual((await readdir(trash)).sort(), ['.dsh-clean-archived-sessions', recent, 'unrelated.txt'].sort())
+  assert.deepEqual((await readdir(trash)).sort(), ['.dsh-clean-archived-sessions', 'session-old-1700000000000', recent, 'unrelated.txt'].sort())
 })
 
 test('an archived subagent child whose parent exists is listed but never deleted alone', async () => {
@@ -283,11 +327,242 @@ test('refuses a trashDir that other users can write', { skip: process.platform =
 
 test('moves already staged directories back when a later move fails', async () => {
   // The root directory vanished, so its move fails after the child was moved.
-  await rm(join(env.home, 'sessions', '--proj--', 'archivedRoot'), { recursive: true })
+  let checks = 0
+  env.state.onActivity = async (id) => {
+    if (id === 'archivedRoot' && ++checks === 2) await rm(join(env.project, id), { recursive: true })
+  }
   const res = await env.remove('archivedRoot')
   assert.equal(res.payload.code, 'move-failed')
   assert.ok(await env.exists('archivedChild'))
   assert.deepEqual(await readdir(join(env.home, 'trash', 'clean-archived-sessions')), ['.dsh-clean-archived-sessions'])
   assert.ok(!env.calls.some(([kind]) => kind === 'schedule-delete' || kind === 'unarchive'))
   assert.deepEqual(env.state.archived, ['archivedRoot', 'busy'])
+})
+
+test('keeps queued user input even before the first turn', async () => {
+  const queuedInput = { type: 'agent/inbox/spliced', data: { inserted: [{ role: 'user', source: { kind: 'user' } }] } }
+  env.sessions.blank.events.push(queuedInput)
+  assert.ok(!(await env.list()).payload.blank.some(row => row.sessionId === 'blank'))
+  assert.equal((await env.remove('blank')).payload.code, 'not-deletable')
+  assert.ok(await env.exists('blank'))
+
+  env.state.onLock = id => { if (id === 'ungroupedBlank') env.sessions[id].events.push(queuedInput) }
+  assert.equal((await env.remove('ungroupedBlank')).payload.code, 'not-deletable')
+  assert.ok(await env.exists('ungroupedBlank'))
+})
+
+test('a session with a persisted child does not qualify for empty-session deletion', async () => {
+  env.sessions.orphan.header.parentSession = 'blank'
+  assert.ok(!(await env.list()).payload.blank.some(row => row.sessionId === 'blank'))
+  assert.equal((await env.remove('blank')).payload.code, 'not-deletable')
+  assert.ok(await env.exists('blank') && await env.exists('orphan'))
+})
+
+test('keeps a hidden unreadable archive entry and its readable subagent', async () => {
+  env.sessions.archivedRoot.unreadable = true
+  const { payload } = await env.list()
+  const row = payload.items.find(item => item.sessionId === 'archivedRoot')
+  assert.equal(row.missing, false)
+  assert.equal(row.deleteBlocked, 'unreadable')
+  assert.ok(!payload.orphans.some(item => item.sessionId === 'archivedChild'))
+  assert.equal((await env.remove('archivedChild')).payload.code, 'unreadable')
+  assert.equal((await env.remove('archivedRoot')).payload.code, 'unreadable')
+  assert.ok(env.state.archived.includes('archivedRoot'))
+  assert.ok(await env.exists('archivedRoot') && await env.exists('archivedChild'))
+})
+
+test('a parent catalog prevents deleting a tree with an unreadable persisted child', async () => {
+  env.sessions.archivedChild.unreadable = true
+  env.sessions.archivedRoot.events.push({ type: 'subagent/catalog', seq: 1, data: { childId: 'archivedChild', mode: 'continuable' } })
+  assert.equal((await env.remove('archivedRoot')).payload.code, 'unreadable')
+  assert.ok(env.state.archived.includes('archivedRoot'))
+  assert.ok(await env.exists('archivedRoot') && await env.exists('archivedChild'))
+})
+
+test('ignores inherited and external catalog entries when deleting a tree', async () => {
+  env.sessions.archivedRoot.inheritedEventCount = 2
+  env.sessions.archivedRoot.events.push(
+    { type: 'subagent/catalog', seq: 1, data: { childId: 'normal', mode: 'continuable' } },
+    { type: 'subagent/catalog', seq: 3, data: { childId: 'ungroupedUsed', mode: 'external' } },
+  )
+  assert.equal((await env.remove('archivedRoot')).payload.deletedSessions, 2)
+  assert.ok(await env.exists('normal') && await env.exists('ungroupedUsed'))
+})
+
+test('a successful unarchive that already has the registry queue wins over deletion', async () => {
+  const restoring = Promise.withResolvers()
+  const allowUnarchive = Promise.withResolvers()
+  const checked = Promise.withResolvers()
+  let checks = 0
+  env.state.onUnarchive = async () => { restoring.resolve(); await allowUnarchive.promise }
+  env.state.onActivity = id => { if (id === 'archivedRoot' && ++checks === 2) checked.resolve() }
+  const unarchive = env.unarchive('archivedRoot')
+  await restoring.promise
+  const deleting = env.remove('archivedRoot')
+  await checked.promise
+  assert.ok(await env.exists('archivedRoot'))
+  allowUnarchive.resolve()
+  await unarchive
+  assert.equal((await deleting).payload.code, 'not-deletable')
+  assert.ok(await env.exists('archivedRoot') && await env.exists('archivedChild'))
+})
+
+test('a stale archived row cannot delete a session that is now only eligible as empty', async () => {
+  env.state.archived.push('blank')
+  const { kind } = (await env.list()).payload.items.find(row => row.sessionId === 'blank')
+  await env.unarchive('blank')
+  const result = await env.call('/clean-archived-sessions/delete', 'POST', { sessionId: 'blank', kind })
+  assert.equal(result.payload.code, 'not-deletable')
+  assert.ok(await env.exists('blank'))
+})
+
+test('a schedule added during staging makes an empty session ineligible', async () => {
+  env.state.onScheduleCatalog = async () => {
+    if (!await env.exists('blank') && !env.state.schedules.some(entry => entry.id === 'new-schedule')) {
+      env.state.schedules.push({ id: 'new-schedule', status: 'paused', target: { kind: 'session', sessionId: 'blank' } })
+    }
+  }
+  assert.equal((await env.remove('blank')).payload.code, 'not-deletable')
+  assert.ok(await env.exists('blank'))
+  assert.ok(env.state.schedules.some(entry => entry.id === 'new-schedule'))
+})
+
+test('schedule cleanup preserves a task retargeted after enumeration', async () => {
+  env.state.onScheduleEdit = id => {
+    if (id === 'task-archived') {
+      const entry = env.state.schedules.find(task => task.id === id)
+      entry.target = { kind: 'session', sessionId: 'normal' }
+      entry.updatedAt = '2026-11-30T08:00:00.000Z'
+    }
+  }
+  const first = await env.remove('archivedRoot')
+  assert.equal(first.payload.pendingCleanup, true)
+  assert.equal(first.payload.removedSchedules, 0)
+  assert.equal(env.state.schedules.find(entry => entry.id === 'task-archived').target.sessionId, 'normal')
+
+  const { transactionId } = (await env.list()).payload.pending[0]
+  const retry = await env.remove('archivedRoot', transactionId)
+  assert.equal(retry.payload.pendingCleanup, false)
+  assert.equal(retry.payload.removedSchedules, 0)
+  assert.ok(env.state.schedules.some(entry => entry.id === 'task-archived'))
+})
+
+test('committed cleanup can be retried after restarting without an archive entry', async () => {
+  env.state.onScheduleEdit = () => { throw new Error('temporary write failure') }
+  const result = await env.remove('archivedRoot')
+  assert.equal(result.payload.pendingCleanup, true)
+  assert.ok(!env.state.archived.includes('archivedRoot'))
+  await env.stop()
+  env.start()
+  env.state.onScheduleEdit = undefined
+  const [pending] = (await env.list()).payload.pending
+  assert.equal(pending.state, 'committed')
+  assert.ok((await readdir(pending.path)).includes('manifest.json'))
+  const retry = await env.remove('archivedRoot', pending.transactionId)
+  assert.equal(retry.payload.pendingCleanup, false)
+  assert.equal(retry.payload.removedSchedules, 1)
+  assert.deepEqual((await env.list()).payload.pending, [])
+})
+
+test('committed cleanup preserves references when a session ID is reused', async () => {
+  env.state.onScheduleEdit = () => { throw new Error('temporary write failure') }
+  assert.equal((await env.remove('archivedRoot')).payload.pendingCleanup, true)
+  env.state.onScheduleEdit = undefined
+  await env.addSession('archivedRoot', { events: [{ type: 'turn/start' }] })
+  const [pending] = (await env.list()).payload.pending
+  const retry = await env.remove('archivedRoot', pending.transactionId)
+  assert.equal(retry.payload.pendingCleanup, false)
+  assert.ok(retry.payload.warnings.some(warning => warning.code === 'session-recreated'))
+  assert.ok(await env.exists('archivedRoot'))
+  assert.ok(env.state.schedules.some(entry => entry.id === 'task-archived'))
+  assert.ok((await readdir(env.cacheDir)).includes('archivedRoot.json'))
+})
+
+test('retry detaches recorded workspace membership even if the restarted registry filtered it out', async () => {
+  const trash = await openTrash(join(env.home, 'trash', 'clean-archived-sessions'), env.sessionsRoot, { claim: true })
+  const { id } = await stageTransaction(trash, 'blank', [
+    { id: 'blank', segments: ['--proj--', 'blank'], workspaceId: 'workspace-fixture' },
+  ], async () => {})
+  await env.stop()
+  env.state.hideWorkspaceMembers = true
+  env.start()
+  assert.equal((await env.remove('blank', id)).payload.pendingCleanup, false)
+  assert.ok(env.calls.some(([kind, id]) => kind === 'detach' && id === 'blank'))
+})
+
+test('a failed rollback leaves a recoverable manifest and staged files', async () => {
+  const trash = await openTrash(join(env.home, 'trash', 'clean-archived-sessions'), env.sessionsRoot, { claim: true })
+  const members = ['archivedRoot', 'archivedChild'].map(id => ({ id, segments: ['--proj--', id] }))
+  await assert.rejects(stageTransaction(trash, 'archivedRoot', members, async () => {
+    // Simulate a directory being recreated while the original is in staging.
+    await mkdir(join(env.project, 'archivedChild'))
+    throw new Error('stop before commit')
+  }), error => error.code === 'partial' && error.path.includes('prepared-'))
+  await env.stop()
+  env.start()
+  const [pending] = (await env.list()).payload.pending
+  assert.equal(pending.state, 'prepared')
+  const manifest = JSON.parse(await readFile(join(pending.path, 'manifest.json'), 'utf8'))
+  assert.deepEqual(manifest.members, members)
+  const retry = await env.remove('archivedRoot')
+  assert.equal(retry.payload.code, 'partial')
+  assert.equal(retry.payload.path, pending.path)
+  assert.ok(await env.exists('archivedRoot'))
+  assert.equal((await env.remove('orphan')).status, 200)
+  assert.equal(await readFile(join(pending.path, '1', 'session.v4.jsonl.zstd'), 'utf8'), 'x')
+})
+
+test('a definitely missing archive entry cleans its known references without counting a deletion', async () => {
+  await rm(join(env.project, 'busy'), { recursive: true })
+  const busy = (await env.list()).payload.items.find(row => row.sessionId === 'busy')
+  assert.equal(busy.missing, true)
+  const result = await env.remove('busy')
+  assert.equal(result.payload.alreadyMissing, true)
+  assert.equal(result.payload.deletedSessions, 0)
+  assert.ok(!env.state.archived.includes('busy'))
+  assert.ok(!(await readdir(env.cacheDir)).includes('busy.json'))
+})
+
+test('a JSONL ID outside the projection cache key alphabet can still be deleted', async () => {
+  await env.addSession('team/session', { events: [{ type: 'turn/start' }] }, 'team~002Fsession')
+  env.state.archived.push('team/session')
+  const root = join(env.cacheDir, 'team')
+  await mkdir(root)
+  await writeFile(join(root, 'session.json'), 'separate data')
+  const result = await env.remove('team/session')
+  assert.equal(result.payload.deletedSessions, 1)
+  assert.equal(await readFile(join(root, 'session.json'), 'utf8'), 'separate data')
+})
+
+test('unload waits for admitted work and aborts an uncommitted deletion', async () => {
+  const checking = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  env.state.onActivity = async () => { checking.resolve(); await resume.promise }
+  const deletion = env.remove('archivedRoot')
+  await checking.promise
+  let unloaded = false
+  const stopping = env.stop().then(() => { unloaded = true })
+  assert.equal((await env.remove('orphan')).status, 503)
+  assert.equal(unloaded, false)
+  resume.resolve()
+  assert.equal((await deletion).payload.code, 'stopping')
+  await stopping
+  assert.ok(await env.exists('archivedRoot') && await env.exists('archivedChild'))
+  assert.equal(env.routes.size, 0)
+})
+
+test('unload drains a committed deletion before removing the routes', async () => {
+  const cleanup = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  env.state.onScheduleEdit = async () => { cleanup.resolve(); await resume.promise }
+  const deletion = env.remove('archivedRoot')
+  await cleanup.promise
+  const stopping = env.stop()
+  assert.equal((await env.remove('orphan')).status, 503)
+  assert.equal(env.routes.size, 2)
+  resume.resolve()
+  assert.equal((await deletion).payload.pendingCleanup, false)
+  await stopping
+  assert.equal(env.routes.size, 0)
+  assert.ok(!await env.exists('archivedRoot'))
 })

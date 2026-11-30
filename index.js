@@ -13,25 +13,27 @@
  * profiles (CLI, ACP, SDK) sharing the sessions root may still resume them.
  *
  * Deletion contract:
- * - Every Session of the tree (root plus recursive `origin: 'subagent'`
- *   descendants) must be idle and not live in this process. The persistence
- *   write lock of every member is held from before the eligibility recheck
- *   until the files are gone, so no Agent can resume them meanwhile. A live
- *   Session cannot be released without a restart (`in-use`).
- * - Eligibility and activity are checked again under the locks. The directory
- *   move into the trash directory is the commit point; schedules, workspace
- *   membership, pins, caches, and the archive entry are cleaned only after it.
+ * - Write ownership fences the Session tree while its files are staged. An
+ *   archived root also commits within the Workspace registry's unarchive queue.
+ * - Only a committed transaction can erase staged files. Its manifest lives
+ *   until post-commit cleanup succeeds, including across Host restarts.
  * - Ordinary forks and shared content-addressed attachments are never removed.
  */
 
-import { lstat, mkdir, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { unlink } from 'node:fs/promises'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+import {
+  DeleteRefusal, errorText, finishTransaction, isENOENT, listTransactions,
+  openTrash, sessionSegments, stageTransaction, syncDirectory,
+} from './trash.js'
 
 export const name = 'clean-archived-sessions'
 export const inject = ['webServer', 'workspaceRegistry', 'sessionPersistence']
 
 const LIST_PATH = '/clean-archived-sessions/list'
 const DELETE_PATH = '/clean-archived-sessions/delete'
+const CANDIDATE_KINDS = new Set(['archived', 'blank', 'orphan'])
 const MAX_BODY_BYTES = 4096
 const MAX_ID_LENGTH = 256
 /**
@@ -41,32 +43,10 @@ const MAX_ID_LENGTH = 256
 const DEFAULT_BLANK_SCAN_MAX_BYTES = 256 * 1024
 /** Session descriptions and blankness reads in flight per listing. */
 const LIST_CONCURRENCY = 4
-/** Marker file that proves this plugin created the trash directory. */
-const TRASH_MARKER = '.dsh-clean-archived-sessions'
-/** Name of a staged Session directory: `<session directory>-<epoch ms>`. */
-const STAGED_NAME = /^.+-(\d{13,})$/
-/**
- * Staged directories younger than this are left alone by the sweep: another
- * DSH process sharing the trash directory may still be committing or rolling
- * them back.
- */
-const SWEEP_MIN_AGE_MS = 10 * 60 * 1000
 /** Projection keys read from the projection cache as zero-I/O hints. */
 const CACHED_KEYS = ['sessionListMetadata', 'turnOutline', 'title']
-
-/** Failure with a stable code the Client localizes. */
-class DeleteRefusal extends Error {
-  /**
-   * @param {string} code - stable refusal code.
-   * @param {string} message - English diagnostic.
-   * @param {number} status - HTTP status.
-   */
-  constructor(code, message, status = 409) {
-    super(message)
-    this.code = code
-    this.status = status
-  }
-}
+/** Storage JSON's per-record key format. JSONL Session ids can use a wider alphabet. */
+const CACHE_KEY = /^[A-Za-z0-9_-]+$/
 
 function sendJson(res, status, payload) {
   res.statusCode = status
@@ -98,24 +78,6 @@ async function readBoundedBody(req) {
 
 function isOwner(peer) {
   return peer?.principal?.kind === 'owner'
-}
-
-function isENOENT(error) {
-  return error !== null && typeof error === 'object' && error.code === 'ENOENT'
-}
-
-function errorText(error) {
-  return error instanceof Error ? error.message : String(error)
-}
-
-/** Abort signal that fires when the connection closes before the response finishes. */
-function requestSignal(res) {
-  const controller = new AbortController()
-  // `res` closes after the response is sent or when the client goes away;
-  // only the second case aborts. The request stream's own `close` fires as
-  // soon as a GET body is consumed, so it is not a disconnect signal.
-  res.on?.('close', () => { if (!res.writableEnded) controller.abort() })
-  return controller.signal
 }
 
 /**
@@ -155,45 +117,81 @@ async function mapLimited(values, limit, operation) {
       results[index] = await operation(values[index])
     }
   }
-  await Promise.all(Array.from({ length: Math.min(limit, values.length) }, worker))
+  const settled = await Promise.allSettled(Array.from({ length: Math.min(limit, values.length) }, worker))
+  const failed = settled.find(outcome => outcome.status === 'rejected')
+  if (failed !== undefined) throw failed.reason
   return results
+}
+
+function indexSessions(snapshots) {
+  const byId = new Map()
+  const children = new Map()
+  for (const snapshot of snapshots) {
+    const { id, origin, parentSession } = snapshot.header
+    byId.set(id, snapshot)
+    if (origin !== 'subagent' || parentSession === undefined) continue
+    const siblings = children.get(parentSession)
+    if (siblings === undefined) children.set(parentSession, [id])
+    else siblings.push(id)
+  }
+  return { byId, children }
+}
+
+function collectTree(rootId, children) {
+  // Sets visit appended ids and deduplicate cycles as well as ordinary children.
+  const tree = new Set([rootId])
+  for (const id of tree) for (const child of children.get(id) ?? []) tree.add(child)
+  return tree
+}
+
+function isBlankLog(events) {
+  return !events.some(event => event.type === 'turn/start' || event.type === 'user/message'
+    || event.type === 'assistant/message' || (event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0))
 }
 
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
   const registry = ctx.workspaceRegistry
   const persistence = ctx.sessionPersistence
+  const root = persistence.config?.root
+  const sessionsRoot = typeof root === 'string' && typeof persistence.hasStoredJsonl === 'function' ? resolve(root) : undefined
+  const trashDir = sessionsRoot === undefined ? undefined
+    : config.trashDir ?? join(dirname(sessionsRoot), 'trash', 'clean-archived-sessions')
+  const projectionCacheDir = sessionsRoot === undefined ? undefined
+    : config.projectionCacheDir ?? join(dirname(sessionsRoot), 'storages', 'session_projcache', 'sessions')
+  const lifetime = new AbortController()
+  const reads = new Set()
+  const archiveAdmission = new AsyncLocalStorage()
   let queue = Promise.resolve()
 
-  /** Serialize deletions so two requests never fence or move the same tree. */
+  /** Serialize mutations and reject queued requests when the plugin is stopping. */
   const serialized = (operation) => {
-    const result = queue.then(operation)
+    const result = queue.then(() => {
+      checkRunning()
+      return operation()
+    })
     queue = result.then(() => {}, () => {})
     return result
   }
 
   const isLive = id => ctx.get('agents')?.get(id) !== undefined || ctx.get('sessions')?.get(id) !== undefined
 
-  /** Root id plus recursive subagent descendants, root first. */
-  function collectTree(rootId, snapshots) {
-    const children = new Map()
-    for (const { header } of snapshots) {
-      if (header.origin !== 'subagent' || header.parentSession === undefined) continue
-      const list = children.get(header.parentSession)
-      if (list === undefined) children.set(header.parentSession, [header.id])
-      else list.push(header.id)
+  function checkRunning() {
+    lifetime.signal.throwIfAborted()
+  }
+
+  /** Unlike `stat` and `list`, this checks for a generation even if its header does not decode. */
+  async function physicalPresence(id) {
+    if (isLive(id)) return 'present'
+    if (sessionsRoot === undefined) return 'unknown'
+    try {
+      const stored = await persistence.hasStoredJsonl(id)
+      if (stored === true) return 'present'
+      if (stored === false) return 'absent'
+    } catch (error) {
+      ctx.logger.debug('clean-archived-sessions: cannot check storage for %s: %s', id, errorText(error))
     }
-    const order = []
-    const seen = new Set()
-    const pending = [rootId]
-    while (pending.length > 0) {
-      const id = pending.shift()
-      if (seen.has(id)) continue
-      seen.add(id)
-      order.push(id)
-      for (const child of children.get(id) ?? []) pending.push(child)
-    }
-    return order
+    return 'unknown'
   }
 
   /**
@@ -201,36 +199,38 @@ export function apply(ctx, rawConfig) {
    * is only a hint: `blank: false` is final because blankness only ever turns
    * false, while `blank: true` still needs the log.
    */
-  function cachedValues(header) {
+  function cachedValues(header, keys = CACHED_KEYS) {
     try {
-      return ctx.get('sessionProjectionCache')?.cachedSnapshot(header, CACHED_KEYS)?.values
+      return ctx.get('sessionProjectionCache')?.cachedSnapshot(header, keys)?.values
     } catch (error) {
       ctx.logger.debug('clean-archived-sessions: cached projections of %s unavailable: %s', header.id, errorText(error))
       return undefined
     }
   }
 
-  /** Whether an open handle's log has no `turn/start`, the Host's own blankness rule. */
-  async function handleIsBlank(handle, signal) {
-    const { events } = await handle.read(undefined, undefined, { signal })
-    return !events.some(event => event.type === 'turn/start')
-  }
-
-  /** Whether a cold stored Session never started a turn; unreadable or large logs count as not blank. */
+  /** The sidebar's blank flag does not cover durable input queued before the first turn. */
   async function storedIsBlank(snapshot, signal) {
-    if (typeof snapshot.sizeBytes !== 'number' || snapshot.sizeBytes > config.blankScanMaxBytes) return false
-    if (cachedValues(snapshot.header)?.sessionListMetadata?.blank === false) return false
+    if (!canScanBlank(snapshot)) return false
+    if (cachedValues(snapshot.header, ['sessionListMetadata'])?.sessionListMetadata?.blank === false) return false
     let handle
     try {
       handle = await persistence.open(snapshot.header.id, 'read', { signal })
-      return await handleIsBlank(handle, signal)
+      const { events } = await handle.read(undefined, undefined, { signal })
+      return isBlankLog(events)
     } catch (error) {
       if (signal?.aborted) throw error
       ctx.logger.debug('clean-archived-sessions: blankness of %s unavailable: %s', snapshot.header.id, errorText(error))
       return false
     } finally {
-      await handle?.close().catch(() => {})
+      await handle?.close().catch(error => {
+        ctx.logger.debug('clean-archived-sessions: could not close %s: %s', snapshot.header.id, errorText(error))
+      })
     }
+  }
+
+  function canScanBlank(snapshot) {
+    return snapshot.header.isSeeded !== true && typeof snapshot.sizeBytes === 'number'
+      && snapshot.sizeBytes <= config.blankScanMaxBytes
   }
 
   /** Session ids any stored schedule targets; such Sessions are never offered as empty. */
@@ -244,34 +244,37 @@ export function apply(ctx, rawConfig) {
     return ids
   }
 
-  /**
-   * Classify one stored root without reading its log.
-   * @returns {'archived' | 'orphan' | 'blank-candidate' | undefined}
-   */
-  function classifyHeader(header, stored, archived, scheduled) {
-    if (header.origin === 'subagent') {
-      // A child whose parent still exists is deleted with that parent, even when archived on its own.
-      if (header.parentSession !== undefined && stored.has(header.parentSession)) return undefined
-      return archived.has(header.id) ? 'archived' : 'orphan'
+  async function subagentBlock(header, byId, protectedIds) {
+    const parent = header.parentSession
+    if (parent === undefined) return 'unreadable'
+    if (protectedIds.has(parent)) return 'partial'
+    if (byId?.has(parent) || isLive(parent)) return 'subagent'
+    const presence = await physicalPresence(parent)
+    if (presence === 'absent') return undefined
+    if (byId === undefined && presence === 'present') {
+      try {
+        if (await persistence.stat(parent) !== undefined) return 'subagent'
+      } catch (error) {
+        ctx.logger.debug('clean-archived-sessions: cannot read parent %s: %s', parent, errorText(error))
+      }
     }
-    if (archived.has(header.id)) return 'archived'
-    if (header.cwd === undefined || scheduled.has(header.id) || isLive(header.id)) return undefined
-    return 'blank-candidate'
+    return 'unreadable'
   }
 
-  function describe(sessionId, byId, snapshots, members) {
-    const snapshot = byId.get(sessionId)
-    if (snapshot === undefined) return { sessionId, missing: true, live: isLive(sessionId), subagentCount: 0 }
-    const tree = collectTree(sessionId, snapshots)
+  function describe(snapshot, index, members, deleteBlocked) {
+    const sessionId = snapshot.header.id
+    const tree = collectTree(sessionId, index.children)
     let sizeBytes = 0
-    for (const id of tree) sizeBytes += byId.get(id)?.sizeBytes ?? 0
+    let live = false
+    for (const id of tree) {
+      sizeBytes += index.byId.get(id)?.sizeBytes ?? 0
+      live ||= isLive(id)
+    }
     const cached = cachedValues(snapshot.header)
     const turns = Array.isArray(cached?.turnOutline) ? cached.turnOutline : undefined
     const preview = turns?.find(entry => typeof entry?.prompt === 'string' && entry.prompt.trim() !== '')?.prompt
     const lastPromptAt = cached?.sessionListMetadata?.lastPromptAt
     const title = cached?.title?.title ?? cachedPredecessorTitle(snapshot.header)
-    const parent = snapshot.header.parentSession
-    const attachedChild = snapshot.header.origin === 'subagent' && parent !== undefined && byId.has(parent)
     return {
       sessionId,
       ...(typeof title === 'string' && title.trim() !== '' ? { title } : {}),
@@ -281,11 +284,11 @@ export function apply(ctx, rawConfig) {
       ...(turns === undefined ? {} : { turnCount: turns.length }),
       ...(preview === undefined ? {} : { preview }),
       sizeBytes,
-      subagentCount: tree.length - 1,
+      subagentCount: tree.size - 1,
       subagent: snapshot.header.origin === 'subagent',
       ungrouped: !members.has(sessionId),
-      ...(attachedChild ? { deleteBlocked: 'subagent' } : {}),
-      live: tree.some(isLive),
+      ...(deleteBlocked === undefined ? {} : { deleteBlocked }),
+      live,
       missing: false,
     }
   }
@@ -309,74 +312,98 @@ export function apply(ctx, rawConfig) {
   /** Describe archived, empty, and orphaned Sessions without activating any of them. */
   async function listCandidates(signal) {
     const snapshots = await persistence.list({ signal })
-    const byId = new Map(snapshots.map(snapshot => [snapshot.header.id, snapshot]))
-    const stored = new Set(byId.keys())
+    const index = indexSessions(snapshots)
     const archived = new Set(registry.archivedSessionIds)
     const scheduled = await scheduledIds()
     const members = memberIds()
-    const orphans = []
-    const candidates = []
-    for (const snapshot of [...snapshots].sort((left, right) => right.header.createdAt - left.header.createdAt)) {
-      const kind = classifyHeader(snapshot.header, stored, archived, scheduled)
-      if (kind === 'orphan') orphans.push(snapshot.header.id)
-      else if (kind === 'blank-candidate') candidates.push(snapshot)
-    }
-    const flags = await mapLimited(candidates, LIST_CONCURRENCY, snapshot => storedIsBlank(snapshot, signal))
+    const pending = await transactions(signal)
+    const protectedIds = new Set(pending.flatMap(transaction => transaction.manifest.members.map(member => member.id)))
+    const storageBlock = sessionsRoot === undefined ? 'unsupported-storage' : undefined
+    const items = await mapLimited([...archived].filter(id => !protectedIds.has(id)), LIST_CONCURRENCY, async (id) => {
+      signal.throwIfAborted()
+      const snapshot = index.byId.get(id)
+      if (snapshot === undefined) {
+        const live = isLive(id)
+        const missing = await physicalPresence(id) === 'absent'
+        const deleteBlocked = storageBlock ?? (missing || live ? undefined : 'unreadable')
+        return { sessionId: id, missing, live, subagentCount: 0, deleteBlocked }
+      }
+      let deleteBlocked = storageBlock
+      if (deleteBlocked === undefined && snapshot.header.origin === 'subagent') {
+        deleteBlocked = await subagentBlock(snapshot.header, index.byId, protectedIds)
+      }
+      return describe(snapshot, index, members, deleteBlocked)
+    })
+    const candidates = snapshots.filter(({ header }) => !archived.has(header.id) && !protectedIds.has(header.id))
+      .sort((left, right) => right.header.createdAt - left.header.createdAt)
+    const classified = await mapLimited(candidates, LIST_CONCURRENCY, async (snapshot) => {
+      signal.throwIfAborted()
+      const { header } = snapshot
+      if (header.origin === 'subagent') {
+        if (storageBlock === undefined && await subagentBlock(header, index.byId, protectedIds) === undefined) {
+          return { kind: 'orphan', item: describe(snapshot, index, members) }
+        }
+      } else if (header.cwd !== undefined && !index.children.has(header.id) && !scheduled.has(header.id)
+        && !isLive(header.id) && await storedIsBlank(snapshot, signal)) {
+        return { kind: 'blank', item: { ...describe(snapshot, index, members, storageBlock), blank: true } }
+      }
+    })
     signal?.throwIfAborted()
-    const describeAll = ids => ids.map(id => describe(id, byId, snapshots, members))
     return {
-      items: describeAll([...registry.archivedSessionIds]),
-      blank: describeAll(candidates.filter((_, index) => flags[index]).map(snapshot => snapshot.header.id))
-        .map(item => ({ ...item, blank: true })),
-      orphans: describeAll(orphans),
+      items: items.map(item => ({ ...item, kind: 'archived' })),
+      blank: classified.filter(entry => entry?.kind === 'blank').map(({ item, kind }) => ({ ...item, kind })),
+      orphans: classified.filter(entry => entry?.kind === 'orphan').map(({ item, kind }) => ({ ...item, kind })),
+      pending: pending.map(({ id, state, path, manifest }) => ({ transactionId: id, state, path, sessionId: manifest.sessionId })),
     }
   }
 
-  /**
-   * Why one stored root may be deleted, or a refusal.
-   * @param {(snapshot) => Promise<boolean>} isBlank - blankness test (cold read, or the held handle).
-   * @returns {Promise<'archived' | 'orphan' | 'blank'>}
-   */
-  async function eligibility(sessionId, snapshots, isBlank) {
-    const byId = new Map(snapshots.map(snapshot => [snapshot.header.id, snapshot]))
-    const snapshot = byId.get(sessionId)
-    if (snapshot === undefined) throw new DeleteRefusal('not-deletable', `session '${sessionId}' is not stored`)
-    const kind = classifyHeader(snapshot.header, new Set(byId.keys()), new Set(registry.archivedSessionIds), await scheduledIds())
-    if (kind === 'archived' || kind === 'orphan') return kind
-    if (kind === 'blank-candidate' && await isBlank(snapshot)) return 'blank'
-    if (snapshot.header.origin === 'subagent') {
-      throw new DeleteRefusal('subagent', `session '${sessionId}' is a subagent child; delete its root instead`)
-    }
-    throw new DeleteRefusal('not-deletable', `session '${sessionId}' is not archived, empty, or an orphaned subagent`)
+  async function transactions(signal) {
+    return sessionsRoot === undefined ? [] : listTransactions(await openTrash(trashDir, sessionsRoot), signal)
   }
 
-  async function assertIdle(sessionId, tree) {
-    if (tree.some(isLive)) throw new DeleteRefusal('in-use', `session '${sessionId}' or a descendant is live in this process`)
-    const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
-    if (activity.length > 0) {
-      throw new DeleteRefusal('active', `session '${sessionId}' is active: ${activity.map(entry => entry.kind).join(', ')}`)
+  async function observe(id) {
+    let snapshot
+    try {
+      snapshot = await persistence.stat(id)
+    } catch (error) {
+      throw new DeleteRefusal('unreadable', `session '${id}' cannot be inspected: ${errorText(error)}`)
     }
+    if (snapshot === undefined && await physicalPresence(id) !== 'absent') {
+      throw new DeleteRefusal('unreadable', `session '${id}' cannot be confirmed absent`)
+    }
+    return snapshot
   }
 
-  /** Session directory of one stored Session, validated to lie under `sessionsRoot`. */
-  function sessionDirectoryOf(snapshot, sessionsRoot) {
-    const location = snapshot.location
-    if (location === undefined || location.kind !== 'jsonl' || typeof location.path !== 'string') {
-      throw new DeleteRefusal('unsupported-storage', `session '${snapshot.header.id}' has no JSONL file location`)
+  async function eligibility(snapshot, isBlank, protectedBy) {
+    const { header } = snapshot
+    const { id } = header
+    if (header.origin === 'subagent') {
+      const blocked = await subagentBlock(header, undefined, protectedBy)
+      if (blocked !== undefined) throw new DeleteRefusal(blocked, `cannot confirm the parent of subagent session '${id}' is gone`)
+      return registry.archivedSessionIds.includes(id) ? 'archived' : 'orphan'
     }
-    const directory = dirname(resolve(location.path))
-    if (sessionsRoot !== undefined && dirname(dirname(directory)) !== sessionsRoot) {
-      throw new DeleteRefusal('unsupported-storage', `session '${snapshot.header.id}' lies outside '${sessionsRoot}'`)
-    }
-    return directory
+    if (registry.archivedSessionIds.includes(id)) return 'archived'
+    if (header.cwd !== undefined && !isLive(id) && !(await scheduledIds()).has(id) && await isBlank()) return 'blank'
+    throw new DeleteRefusal('not-deletable', `session '${id}' is not archived, empty, or an orphaned subagent`)
+  }
+
+  async function assertIdle(ids) {
+    await mapLimited(ids, LIST_CONCURRENCY, async (sessionId) => {
+      if (isLive(sessionId)) throw new DeleteRefusal('in-use', `session '${sessionId}' is live in this process`)
+      const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+      if (activity.length > 0) {
+        throw new DeleteRefusal('active', `session '${sessionId}' is active: ${activity.map(entry => entry.kind).join(', ')}`)
+      }
+    })
   }
 
   /** Take the write lock of one Session, retrying once when a related generation was just published. */
   async function lock(id) {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await persistence.open(id, 'write')
+        return await persistence.open(id, 'write', { signal: lifetime.signal })
       } catch (error) {
+        checkRunning()
         if (error?.name === 'SessionAlreadyOwnedError') throw new DeleteRefusal('in-use', `session '${id}' is held by a writer`)
         if (error?.name === 'JsonlGenerationSourceChangedError' && attempt === 0) continue
         if (error?.name === 'SessionPersistenceCorruptionError' || error?.name === 'SessionFormatUnsupportedError') {
@@ -412,8 +439,11 @@ export function apply(ctx, rawConfig) {
       for (const entry of await schedule.catalog()) {
         if (entry.target?.sessionId === undefined || !members.has(entry.target.sessionId)) continue
         try {
-          const result = await schedule.edit({ id: entry.id, action: 'delete' })
+          const result = await schedule.edit({ id: entry.id, action: 'delete', expectedUpdatedAt: entry.updatedAt ?? null })
           if (result?.deleted === true) removed += 1
+          else if (result?.code !== 'schedule_not_found') {
+            warnings.push({ code: 'schedule-delete-failed', scheduleId: entry.id, message: result?.code })
+          }
         } catch (error) {
           warnings.push({ code: 'schedule-delete-failed', scheduleId: entry.id, message: errorText(error) })
         }
@@ -424,12 +454,14 @@ export function apply(ctx, rawConfig) {
     return removed
   }
 
-  async function forgetInRegistry(ids, warnings) {
-    // Detach only where the id is listed: any Workspace mutation also prunes
-    // every accounted id whose cwd no longer validates (entity `mutate`).
+  async function forgetInRegistry(ids, members, warnings) {
+    // A restarted registry can hide missing session ids before its durable
+    // workspace membership has been updated. The manifest records the old owner.
+    const priorOwners = new Map(members.filter(member => member.workspaceId !== undefined).map(member => [member.id, member.workspaceId]))
     for (const workspace of registry.list()) {
+      const visible = new Set(workspace.sessionIds)
       for (const id of ids) {
-        if (!workspace.sessionIds.includes(id)) continue
+        if (!visible.has(id) && !(priorOwners.has(id) && priorOwners.get(id) === workspace.id)) continue
         try {
           await workspace.detachSession(id)
         } catch (error) {
@@ -458,146 +490,187 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  /**
-   * Make sure the trash directory exists, belongs to this plugin, and can take
-   * a rename from the sessions root. Paths are compared after resolving
-   * symbolic links. On POSIX the directory must be owned by this user and not
-   * writable by others, because session logs pass through it. A new or empty
-   * directory is claimed with a regular marker file; a non-empty directory
-   * without one is refused, so a shared folder never has its contents touched.
-   * @returns {Promise<string>} the resolved trash directory.
-   */
-  async function claimTrash(trashDir, sessionsRoot) {
-    await mkdir(trashDir, { recursive: true, mode: 0o700 })
-    const [realTrash, realSessions] = await Promise.all([realpath(trashDir), realpath(sessionsRoot)])
-    const contains = (outer, inner) => inner === outer || inner.startsWith(outer + sep)
-    if (contains(realTrash, realSessions) || contains(realSessions, realTrash)) {
-      throw new DeleteRefusal('bad-config', `trashDir '${realTrash}' must not contain or lie inside '${realSessions}'`, 500)
-    }
-    const [trashStat, sessionsStat] = await Promise.all([stat(realTrash), stat(realSessions)])
-    if (trashStat.dev !== sessionsStat.dev) {
-      throw new DeleteRefusal('cross-device', `trashDir '${realTrash}' is not on the filesystem of '${realSessions}'`, 500)
-    }
-    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
-    if (process.platform !== 'win32' && uid !== undefined) {
-      if (trashStat.uid !== uid || (trashStat.mode & 0o022) !== 0) {
-        throw new DeleteRefusal('bad-config', `trashDir '${realTrash}' must be owned by this user and not writable by others`, 500)
-      }
-    }
-    const marker = join(realTrash, TRASH_MARKER)
-    try {
-      const markerStat = await lstat(marker)
-      if (!markerStat.isFile() || (uid !== undefined && process.platform !== 'win32' && markerStat.uid !== uid)) {
-        throw new DeleteRefusal('bad-config', `'${marker}' is not this plugin's marker file`, 500)
-      }
-      return realTrash
-    } catch (error) {
-      if (!isENOENT(error)) throw error
-    }
-    if ((await readdir(realTrash)).length > 0) {
-      throw new DeleteRefusal('bad-config', `trashDir '${realTrash}' is not empty and was not created by this plugin`, 500)
-    }
-    await writeFile(marker, 'Staging directory of dsh-clean-archived-sessions.\n', { flag: 'wx', mode: 0o600 })
-    return realTrash
-  }
-
-  /**
-   * Remove leftovers of earlier deletions whose final removal failed. Only
-   * this plugin's staged directories older than {@link SWEEP_MIN_AGE_MS} match.
-   */
-  async function sweepTrash(trashDir) {
-    for (const entry of await readdir(trashDir, { withFileTypes: true })) {
-      const stamp = STAGED_NAME.exec(entry.name)?.[1]
-      if (!entry.isDirectory() || stamp === undefined || Date.now() - Number(stamp) < SWEEP_MIN_AGE_MS) continue
-      await rm(join(trashDir, entry.name), { recursive: true, force: true }).catch((error) => {
-        ctx.logger.warn('clean-archived-sessions: trash leftover %s not removed: %s', entry.name, errorText(error))
-      })
-    }
-  }
-
-  /**
-   * Commit point: move every directory into the trash directory, or none.
-   * When a move fails the already moved directories are moved back; if that
-   * also fails the result is reported as partial with the staged paths.
-   * @returns {Promise<string[]>} staged paths to remove afterwards.
-   */
-  async function stageDirectories(directories, trashDir) {
-    const stamp = Date.now()
-    const moved = []
-    for (const directory of directories) {
-      const target = join(trashDir, `${basename(directory)}-${stamp}`)
+  async function clearProjectionFiles(ids, warnings) {
+    for (const id of ids) {
+      if (!CACHE_KEY.test(id)) continue
       try {
-        await rename(directory, target)
-        moved.push([directory, target])
+        await unlink(join(projectionCacheDir, `${id}.json`))
       } catch (error) {
-        const stranded = []
-        for (const [original, staged] of moved.reverse()) {
-          await rename(staged, original).catch((rollback) => {
-            stranded.push(staged)
-            ctx.logger.warn('clean-archived-sessions: restoring %s failed: %s', original, errorText(rollback))
-          })
-        }
-        if (stranded.length > 0) {
-          throw new DeleteRefusal('partial', `moving '${directory}' failed and ${stranded.length} moved directories could not be restored: ${stranded.join(', ')}`, 500)
-        }
-        throw new DeleteRefusal('move-failed', `moving '${directory}' failed: ${errorText(error)}`, 500)
+        if (!isENOENT(error)) warnings.push({ code: 'cache-delete-failed', sessionId: id, message: errorText(error) })
       }
     }
-    return moved.map(([, staged]) => staged)
   }
 
-  /**
-   * Permanently delete one archived, empty, or orphaned Session tree.
-   * @param {string} sessionId - root Session to delete.
-   * @returns {Promise<object>} deletion summary.
-   */
-  async function deleteSession(sessionId) {
+  async function completeDeletion(transaction, warnings) {
+    const { manifest: { sessionId, members }, path } = transaction
+    try {
+      await syncDirectory(dirname(path))
+    } catch (error) {
+      throw new DeleteRefusal('partial', `Cannot confirm the deletion commit: ${errorText(error)}`, 500, path)
+    }
+    const cleanupWarnings = []
+    const absent = []
+    for (const { id } of members) {
+      const presence = await physicalPresence(id)
+      if (presence === 'absent') absent.push(id)
+      else if (presence === 'present') warnings.push({ code: 'session-recreated', sessionId: id })
+      else cleanupWarnings.push({ code: 'presence-unknown', sessionId: id })
+    }
+
+    const removedSchedules = absent.length === 0 ? 0 : await removeSchedules(absent, cleanupWarnings)
+    await forgetInRegistry(absent, members, cleanupWarnings)
+    await clearProjectionFiles(absent, cleanupWarnings)
+    if (cleanupWarnings.length === 0) await leaveArchive(absent, cleanupWarnings)
+    if (cleanupWarnings.length === 0) {
+      try {
+        await finishTransaction(transaction)
+      } catch (error) {
+        cleanupWarnings.push({ code: 'trash-cleanup-failed', path, message: errorText(error) })
+      }
+    }
+    for (const id of absent) {
+      try {
+        ctx.emit('api-session/removed', id)
+      } catch (error) {
+        ctx.logger.warn('clean-archived-sessions: notifying removal of %s failed: %s', id, errorText(error))
+      }
+    }
+    const deletedSessions = members.filter(member => member.segments !== null).length
+    return {
+      sessionId, deletedSessions, removedSchedules, alreadyMissing: deletedSessions === 0,
+      pendingCleanup: cleanupWarnings.length > 0, warnings: [...warnings, ...cleanupWarnings],
+    }
+  }
+
+  /** The registry invokes the hook inside its own FIFO only if the session is still archived. */
+  async function commitArchived(sessionId, stage) {
+    let transaction
+    let stagingFailure
+    const commit = async () => {
+      try {
+        transaction = await stage()
+      } catch (error) {
+        stagingFailure = error
+        throw error
+      }
+    }
+    try {
+      await archiveAdmission.run({ sessionId, commit }, () => registry.unarchiveSession(sessionId))
+    } catch (error) {
+      if (stagingFailure !== undefined) throw stagingFailure
+      if (transaction === undefined) throw error
+      // Post-commit cleanup will retry the archive write and report any failure that remains.
+      ctx.logger.warn('clean-archived-sessions: updating archive for %s after commit failed: %s', sessionId, errorText(error))
+    }
+    if (transaction === undefined) throw new DeleteRefusal('not-deletable', `session '${sessionId}' is no longer archived`)
+    return transaction
+  }
+
+  async function planTree(sessionId, handles, protectedBy) {
+    const index = indexSessions(await persistence.list({ signal: lifetime.signal }))
+    const tree = collectTree(sessionId, index.children)
+    const members = []
+    let rootBlank = false
+    for (const id of tree) {
+      if (protectedBy.has(id)) throw pendingRefusal(protectedBy.get(id))
+      const snapshot = index.byId.get(id)
+      if (snapshot === undefined) throw new DeleteRefusal('unreadable', `session '${id}' is no longer readable`)
+      const segments = sessionSegments(snapshot.location, sessionsRoot, id)
+      const handle = handles.get(id) ?? await lock(id)
+      handles.set(id, handle)
+      const { events } = await handle.read(undefined, undefined, { signal: lifetime.signal })
+      if (id === sessionId) rootBlank = canScanBlank(snapshot) && isBlankLog(events)
+      members.push({ id, segments })
+
+      // The parent catalog can name persisted children that header listing skipped.
+      for (const event of events) {
+        if (event.type !== 'subagent/catalog' || event.seq < (handle.inheritedEventCount ?? 0) || event.data.mode === 'external') continue
+        const childId = event.data.childId
+        if (tree.has(childId)) continue
+        if (protectedBy.has(childId)) throw pendingRefusal(protectedBy.get(childId))
+        const child = index.byId.get(childId) ?? await observe(childId)
+        if (child?.header.origin !== 'subagent' || child.header.parentSession !== id) continue
+        index.byId.set(childId, child)
+        for (const descendant of collectTree(childId, index.children)) tree.add(descendant)
+      }
+    }
+    return { members, rootSnapshot: index.byId.get(sessionId), rootBlank }
+  }
+
+  function pendingRefusal(transaction) {
+    return new DeleteRefusal('partial', 'A staged deletion needs attention before deleting this session', 409, transaction.path)
+  }
+
+  async function deleteSession(sessionId, { transactionId, kind: expectedKind }) {
+    if (sessionsRoot === undefined) throw new DeleteRefusal('unsupported-storage', 'Deletion requires the JSONL session backend')
+    const pending = await transactions(lifetime.signal)
+    const protectedBy = new Map(pending.flatMap(transaction => transaction.manifest.members.map(member => [member.id, transaction])))
+    const existing = protectedBy.get(sessionId)
+    if (existing !== undefined) {
+      if (existing.state === 'prepared' || existing.manifest.sessionId !== sessionId) throw pendingRefusal(existing)
+      if (transactionId === undefined || transactionId === existing.id) return completeDeletion(existing, [])
+    }
+    if (transactionId !== undefined) throw new DeleteRefusal('not-deletable', 'This cleanup is no longer pending')
+
+    const snapshot = await observe(sessionId)
     const warnings = []
-    const before = await persistence.list()
-    const byIdBefore = new Map(before.map(snapshot => [snapshot.header.id, snapshot]))
-    if (!byIdBefore.has(sessionId)) {
-      // An archived id whose files are gone, or whose header DSH cannot read.
-      if (!registry.archivedSessionIds.includes(sessionId)) {
+    const handles = new Map()
+    let transaction
+    try {
+      if (snapshot === undefined && !registry.archivedSessionIds.includes(sessionId)) {
         throw new DeleteRefusal('not-deletable', `session '${sessionId}' is not stored`)
       }
-      if (isLive(sessionId)) throw new DeleteRefusal('in-use', `session '${sessionId}' is live in this process`)
-      await forgetInRegistry([sessionId], warnings)
-      await leaveArchive([sessionId], warnings)
-      return { sessionId, deletedSessions: 0, removedSchedules: 0, warnings, alreadyMissing: true }
-    }
-    await eligibility(sessionId, before, snapshot => storedIsBlank(snapshot))
-    const treeBefore = collectTree(sessionId, before)
-    await assertIdle(sessionId, treeBefore)
-
-    const rootDirectory = sessionDirectoryOf(byIdBefore.get(sessionId), undefined)
-    const sessionsRoot = dirname(dirname(rootDirectory))
-    const home = dirname(sessionsRoot)
-    const projectionCacheDir = config.projectionCacheDir ?? join(home, 'storages', 'session_projcache', 'sessions')
-    // Validate the trash directory before taking any lock.
-    const trashDir = await claimTrash(config.trashDir ?? join(home, 'trash', 'clean-archived-sessions'), sessionsRoot)
-
-    // Fence: lock root first, then descendants, so publishing a migrated root
-    // generation happens before its children change.
-    const handles = new Map()
-    let tree
-    let staged = []
-    try {
-      for (const id of treeBefore) handles.set(id, await lock(id))
-      await settleWorktreeCleanup(treeBefore, warnings)
-
-      // Recheck everything under the locks, right before the commit point.
-      const now = await persistence.list()
-      tree = collectTree(sessionId, now)
-      for (const id of tree) if (!handles.has(id)) handles.set(id, await lock(id))
-      await eligibility(sessionId, now, () => handleIsBlank(handles.get(sessionId)))
-      await assertIdle(sessionId, tree)
-      const byId = new Map(now.map(snapshot => [snapshot.header.id, snapshot]))
-      const directories = [...tree].reverse().map(id => sessionDirectoryOf(byId.get(id), sessionsRoot))
-
-      await sweepTrash(trashDir)
-      staged = await stageDirectories(directories, trashDir)
+      const kind = snapshot === undefined ? 'archived'
+        : await eligibility(snapshot, () => storedIsBlank(snapshot, lifetime.signal), protectedBy)
+      if (expectedKind !== undefined && expectedKind !== kind) {
+        throw new DeleteRefusal('not-deletable', `eligibility of session '${sessionId}' changed`)
+      }
+      await assertIdle([sessionId])
+      if (snapshot !== undefined) sessionSegments(snapshot.location, sessionsRoot, sessionId)
+      checkRunning()
+      const trash = await openTrash(trashDir, sessionsRoot, { claim: true })
+      let members = [{ id: sessionId, segments: null }]
+      let current = snapshot
+      if (snapshot !== undefined) {
+        handles.set(sessionId, await lock(sessionId))
+        const plan = await planTree(sessionId, handles, protectedBy)
+        members = plan.members
+        current = plan.rootSnapshot
+        if (await eligibility(current, () => plan.rootBlank && plan.members.length === 1, protectedBy) !== kind) {
+          throw new DeleteRefusal('not-deletable', `eligibility of session '${sessionId}' changed`)
+        }
+      }
+      const ids = members.map(member => member.id)
+      await settleWorktreeCleanup(ids, warnings)
+      await assertIdle(ids)
+      const memberIds = new Set(ids)
+      const owners = new Map()
+      for (const workspace of registry.list()) {
+        for (const id of workspace.sessionIds) if (memberIds.has(id)) owners.set(id, workspace.id)
+      }
+      members = members.map(member => ({ ...member, workspaceId: owners.get(member.id) }))
+      const stage = () => {
+        checkRunning()
+        return stageTransaction(trash, sessionId, members, async () => {
+          if (snapshot === undefined && await physicalPresence(sessionId) !== 'absent') {
+            throw new DeleteRefusal('not-deletable', `session '${sessionId}' is no longer absent`)
+          }
+          if (current?.header.origin === 'subagent' && await subagentBlock(current.header, undefined, protectedBy) !== undefined) {
+            throw new DeleteRefusal('not-deletable', `the parent of session '${sessionId}' is no longer absent`)
+          }
+          if (kind !== 'archived' && registry.archivedSessionIds.includes(sessionId)) {
+            throw new DeleteRefusal('not-deletable', `session '${sessionId}' was archived during deletion`)
+          }
+          if (kind === 'blank' && (await scheduledIds()).has(sessionId)) {
+            throw new DeleteRefusal('not-deletable', `session '${sessionId}' now has a schedule`)
+          }
+          if (ids.some(isLive)) throw new DeleteRefusal('in-use', `the tree of session '${sessionId}' is now live`)
+          checkRunning()
+        })
+      }
+      transaction = kind === 'archived' ? await commitArchived(sessionId, stage) : await stage()
     } finally {
-      for (const handle of handles.values()) {
+      for (const handle of [...handles.values()].reverse()) {
         try {
           await handle.close()
         } catch (error) {
@@ -605,55 +678,45 @@ export function apply(ctx, rawConfig) {
         }
       }
     }
-
-    // After the commit point: clean references, then the staged files.
-    const removedSchedules = await removeSchedules(tree, warnings)
-    await forgetInRegistry(tree, warnings)
-    for (const id of tree) {
-      try {
-        await unlink(join(projectionCacheDir, `${id}.json`))
-      } catch (error) {
-        if (!isENOENT(error)) warnings.push({ code: 'cache-delete-failed', sessionId: id, message: errorText(error) })
-      }
-    }
-    for (const path of staged) {
-      try {
-        await rm(path, { recursive: true, force: true })
-      } catch (error) {
-        warnings.push({ code: 'trash-cleanup-failed', path, message: errorText(error) })
-      }
-    }
-    await leaveArchive(tree, warnings)
-    for (const id of tree) ctx.emit('api-session/removed', id)
-    ctx.logger.info('clean-archived-sessions: deleted session %s (%d sessions)', sessionId, tree.length)
-    return { sessionId, deletedSessions: tree.length, removedSchedules, warnings, alreadyMissing: false }
+    return completeDeletion(transaction, warnings)
   }
 
-  ctx.effect(() => ctx.webServer.register({
+  const listRoute = {
     kind: 'exact',
     auth: 'required',
     path: LIST_PATH,
     handler: async (req, res, peer) => {
       if (!isOwner(peer)) return sendJson(res, 403, { code: 'forbidden', message: 'owner access required' })
       if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET')
-      const signal = requestSignal(res)
+      if (lifetime.signal.aborted) return sendJson(res, 503, { code: 'stopping', message: 'plugin is stopping' })
+      const disconnected = new AbortController()
+      const onClose = () => { if (!res.writableEnded) disconnected.abort() }
+      res.once?.('close', onClose)
+      const signal = AbortSignal.any([lifetime.signal, disconnected.signal])
+      const work = listCandidates(signal)
+      reads.add(work)
       try {
-        sendJson(res, 200, await listCandidates(signal))
+        sendJson(res, 200, await work)
       } catch (error) {
-        if (signal.aborted) return
+        if (disconnected.signal.aborted) return
+        if (error instanceof DeleteRefusal) return sendJson(res, error.status, { code: error.code, message: error.message, path: error.path })
         ctx.logger.warn('clean-archived-sessions: listing failed: %s', errorText(error))
         sendJson(res, 500, { code: 'list-failed', message: errorText(error) })
+      } finally {
+        reads.delete(work)
+        res.off?.('close', onClose)
       }
     },
-  }), `clean-archived-sessions: GET ${LIST_PATH}`)
+  }
 
-  ctx.effect(() => ctx.webServer.register({
+  const deleteRoute = {
     kind: 'exact',
     auth: 'required',
     path: DELETE_PATH,
     handler: async (req, res, peer) => {
       if (!isOwner(peer)) return sendJson(res, 403, { code: 'forbidden', message: 'owner access required' })
       if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST')
+      if (lifetime.signal.aborted) return sendJson(res, 503, { code: 'stopping', message: 'plugin is stopping' })
       const essence = String(req.headers['content-type']).split(';', 1)[0]?.trim().toLowerCase()
       if (essence !== 'application/json') {
         return sendJson(res, 415, { code: 'unsupported-media-type', message: 'content-type must be application/json' })
@@ -666,25 +729,48 @@ export function apply(ctx, rawConfig) {
         return sendJson(res, 400, { code: 'bad-request', message: 'request body unreadable' })
       }
       if (text === null) return sendJson(res, 413, { code: 'payload-too-large', message: 'request body is too large' })
-      let sessionId
+      let body
       try {
-        sessionId = JSON.parse(text)?.sessionId
+        body = JSON.parse(text)
       } catch {
         // Malformed JSON is reported as a bad request below.
-        sessionId = undefined
+        body = undefined
       }
+      const { sessionId, transactionId, kind } = body ?? {}
       if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > MAX_ID_LENGTH) {
         return sendJson(res, 400, { code: 'bad-request', message: 'body must be JSON with a string "sessionId"' })
       }
+      if (transactionId !== undefined && (typeof transactionId !== 'string' || !/^[a-f0-9-]{36}$/.test(transactionId))) {
+        return sendJson(res, 400, { code: 'bad-request', message: 'invalid cleanup transaction id' })
+      }
+      if (kind !== undefined && !CANDIDATE_KINDS.has(kind)) {
+        return sendJson(res, 400, { code: 'bad-request', message: 'invalid deletion group' })
+      }
       try {
-        sendJson(res, 200, await serialized(() => deleteSession(sessionId)))
+        checkRunning()
+        sendJson(res, 200, await serialized(() => deleteSession(sessionId, { transactionId, kind })))
       } catch (error) {
         if (error instanceof DeleteRefusal) {
-          return sendJson(res, error.status, { code: error.code, message: error.message })
+          return sendJson(res, error.status, { code: error.code, message: error.message, path: error.path })
         }
         ctx.logger.warn('clean-archived-sessions: deleting %s failed: %s', sessionId, errorText(error))
         sendJson(res, 500, { code: 'delete-failed', message: errorText(error) })
       }
     },
-  }), `clean-archived-sessions: POST ${DELETE_PATH}`)
+  }
+
+  ctx.effect(function* () {
+    yield ctx.on('workspace/session-unarchiving', ({ sessionId }) => {
+      const admission = archiveAdmission.getStore()
+      if (admission?.sessionId === sessionId) return admission.commit()
+    })
+    yield ctx.webServer.register(listRoute)
+    yield ctx.webServer.register(deleteRoute)
+    // Cordis disposes this generator in reverse order. The archive hook and
+    // required services stay available until admitted reads and deletions settle.
+    yield async () => {
+      lifetime.abort(new DeleteRefusal('stopping', 'plugin is stopping', 503))
+      await Promise.allSettled([queue, ...reads])
+    }
+  }, 'clean-archived-sessions: routes and pending operations')
 }
