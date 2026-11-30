@@ -149,12 +149,36 @@ function isBlankLog(events) {
     || event.type === 'assistant/message' || (event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0))
 }
 
+/** DSH's SQLite provider also mounts an isolated legacy JSONL service. Match the injected instance. */
+function isSqliteProvider(ctx, persistence) {
+  const store = ctx.reflect?.store
+  if (store === undefined || typeof persistence.identity !== 'symbol') return false
+  return Object.getOwnPropertySymbols(store).some(key => {
+    const entry = store[key]
+    return entry?.name === 'sessionPersistence' && entry.value?.identity === persistence.identity
+      && entry.ctx?.fiber?.name === 'session-persistence-sqlite-service'
+  })
+}
+
+function storageFormat(snapshot, backend) {
+  const kind = snapshot.location?.kind
+  if (kind === 'jsonl' || kind === 'sqlite') return kind
+  // The SQLite provider's durable rows report an event count but have no per-session file.
+  if (backend === 'sqlite' && kind === undefined && typeof snapshot.eventCount === 'number') return 'sqlite'
+  return 'unknown'
+}
+
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
   const registry = ctx.workspaceRegistry
   const persistence = ctx.sessionPersistence
+  const sqlite = isSqliteProvider(ctx, persistence)
   const root = persistence.config?.root
-  const sessionsRoot = typeof root === 'string' && typeof persistence.hasStoredJsonl === 'function' ? resolve(root) : undefined
+  const sessionsRoot = !sqlite && typeof root === 'string' && typeof persistence.hasStoredJsonl === 'function' ? resolve(root) : undefined
+  const storage = {
+    backend: sqlite ? 'sqlite' : sessionsRoot === undefined ? 'unknown' : 'jsonl',
+    canDelete: sessionsRoot !== undefined,
+  }
   const trashDir = sessionsRoot === undefined ? undefined
     : config.trashDir ?? join(dirname(sessionsRoot), 'trash', 'clean-archived-sessions')
   const projectionCacheDir = sessionsRoot === undefined ? undefined
@@ -265,9 +289,12 @@ export function apply(ctx, rawConfig) {
     const sessionId = snapshot.header.id
     const tree = collectTree(sessionId, index.children)
     let sizeBytes = 0
+    let sizeKnown = true
     let live = false
     for (const id of tree) {
-      sizeBytes += index.byId.get(id)?.sizeBytes ?? 0
+      const size = index.byId.get(id)?.sizeBytes
+      if (typeof size === 'number') sizeBytes += size
+      else sizeKnown = false
       live ||= isLive(id)
     }
     const cached = cachedValues(snapshot.header)
@@ -283,7 +310,8 @@ export function apply(ctx, rawConfig) {
       ...(typeof lastPromptAt === 'number' ? { lastPromptAt } : {}),
       ...(turns === undefined ? {} : { turnCount: turns.length }),
       ...(preview === undefined ? {} : { preview }),
-      sizeBytes,
+      ...(sizeKnown ? { sizeBytes } : {}),
+      storageFormat: storageFormat(snapshot, storage.backend),
       subagentCount: tree.size - 1,
       subagent: snapshot.header.origin === 'subagent',
       ungrouped: !members.has(sessionId),
@@ -314,7 +342,6 @@ export function apply(ctx, rawConfig) {
     const snapshots = await persistence.list({ signal })
     const index = indexSessions(snapshots)
     const archived = new Set(registry.archivedSessionIds)
-    const scheduled = await scheduledIds()
     const members = memberIds()
     const pending = await transactions(signal)
     const protectedIds = new Set(pending.flatMap(transaction => transaction.manifest.members.map(member => member.id)))
@@ -334,22 +361,28 @@ export function apply(ctx, rawConfig) {
       }
       return describe(snapshot, index, members, deleteBlocked)
     })
-    const candidates = snapshots.filter(({ header }) => !archived.has(header.id) && !protectedIds.has(header.id))
-      .sort((left, right) => right.header.createdAt - left.header.createdAt)
-    const classified = await mapLimited(candidates, LIST_CONCURRENCY, async (snapshot) => {
-      signal.throwIfAborted()
-      const { header } = snapshot
-      if (header.origin === 'subagent') {
-        if (storageBlock === undefined && await subagentBlock(header, index.byId, protectedIds) === undefined) {
-          return { kind: 'orphan', item: describe(snapshot, index, members) }
+    // A read-open can import a legacy log into SQLite. Keep unsupported backends on metadata reads.
+    let classified = []
+    if (storage.canDelete) {
+      const scheduled = await scheduledIds()
+      const candidates = snapshots.filter(({ header }) => !archived.has(header.id) && !protectedIds.has(header.id))
+        .sort((left, right) => right.header.createdAt - left.header.createdAt)
+      classified = await mapLimited(candidates, LIST_CONCURRENCY, async (snapshot) => {
+        signal.throwIfAborted()
+        const { header } = snapshot
+        if (header.origin === 'subagent') {
+          if (await subagentBlock(header, index.byId, protectedIds) === undefined) {
+            return { kind: 'orphan', item: describe(snapshot, index, members) }
+          }
+        } else if (header.cwd !== undefined && !index.children.has(header.id) && !scheduled.has(header.id)
+          && !isLive(header.id) && await storedIsBlank(snapshot, signal)) {
+          return { kind: 'blank', item: { ...describe(snapshot, index, members), blank: true } }
         }
-      } else if (header.cwd !== undefined && !index.children.has(header.id) && !scheduled.has(header.id)
-        && !isLive(header.id) && await storedIsBlank(snapshot, signal)) {
-        return { kind: 'blank', item: { ...describe(snapshot, index, members, storageBlock), blank: true } }
-      }
-    })
+      })
+    }
     signal?.throwIfAborted()
     return {
+      storage,
       items: items.map(item => ({ ...item, kind: 'archived' })),
       blank: classified.filter(entry => entry?.kind === 'blank').map(({ item, kind }) => ({ ...item, kind })),
       orphans: classified.filter(entry => entry?.kind === 'orphan').map(({ item, kind }) => ({ ...item, kind })),

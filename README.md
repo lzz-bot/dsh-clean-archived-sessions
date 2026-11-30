@@ -10,7 +10,7 @@ A DeepSeek Harness bundle that adds **Settings > Session cleanup** (设置 > 清
 
 Any other session, including a non-empty session in the sidebar's **Ungrouped** section, must be archived from the sidebar first. Other profiles that share the DSH home (CLI, ACP, SDK) store their sessions in the same folder and may resume them, so the plugin never offers them unless they are archived, empty, or orphaned.
 
-Each row shows the cached title, first prompt, number of turns, last message time, size, and subagent count when DSH has them cached. The page follows the DeepSeek Harness interface language (English or Simplified Chinese) and reloads the lists when sessions are added or removed elsewhere.
+The page shows the active session backend and each listed session's storage format. SQLite can show both native SQLite sessions and older JSONL sessions awaiting import. Each row also shows the title, first prompt, number of turns, last message time, size, and subagent count when available. The page follows the DeepSeek Harness interface language (English or Simplified Chinese) and reloads the lists when sessions are added or removed elsewhere.
 
 ## What deletion removes
 
@@ -45,7 +45,7 @@ When a deletion needs attention, the recovery section appears above the session 
 
 - DeepSeek Harness `^0.2.3-alpha.2` (`engines.dsh`). DSH plugin APIs are pre-stable; recheck after upgrading to 0.3.
 - A Web or Desktop profile (`webServer`, `workspaceRegistry`, `sessionPersistence`). In a profile without them the plugin stays inactive.
-- The shipped JSONL session storage. With another storage backend the page still lists sessions, but deletion is refused.
+- Permanent deletion requires the shipped JSONL session backend. With SQLite or another unsupported backend, the page lists archived sessions using storage metadata. It skips empty and orphan scans so opening the page cannot trigger a legacy JSONL import.
 
 ## Installation
 
@@ -54,7 +54,7 @@ Install this checkout by passing its absolute directory to **Plugins > Add plugi
 Use the following reference to install the published GitHub tag.
 
 ```text
-github:lzz-bot/dsh-clean-archived-sessions#v1.0.3
+github:lzz-bot/dsh-clean-archived-sessions#v1.1.0
 ```
 
 GitHub installations stay on the specified tag. Install again with a newer tag to upgrade.

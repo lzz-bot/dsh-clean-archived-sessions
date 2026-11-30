@@ -17,6 +17,10 @@ window.__ModuleLoader__.load({
         title: 'Session cleanup',
         archivedTitle: 'Archived sessions',
         intro: 'Archived sessions are hidden from the sidebar. Deleting one permanently removes its conversation log, its subagent sessions, and cached data from this computer. Forks and attachments are kept.',
+        storageBackend: 'Session backend · {format}',
+        storageFormat: 'Storage {format}',
+        storageUnknown: 'Unknown',
+        storageReadOnly: 'This backend shows archived sessions. Permanent deletion requires the JSONL session backend.',
         loading: 'Loading archived sessions…',
         empty: 'No archived sessions.',
         loadFailed: 'Could not load archived sessions.',
@@ -96,6 +100,10 @@ window.__ModuleLoader__.load({
         title: '清理会话',
         archivedTitle: '已归档会话',
         intro: '已归档的会话不会显示在侧边栏中。删除后，会话日志、它的子智能体会话和缓存数据会从本机永久移除；分叉会话和附件会保留。',
+        storageBackend: '会话存储后端 · {format}',
+        storageFormat: '存储 {format}',
+        storageUnknown: '未知',
+        storageReadOnly: '当前后端可查看已归档会话。永久删除需要 JSONL 会话存储。',
         loading: '正在加载已归档会话…',
         empty: '没有已归档的会话。',
         loadFailed: '无法加载已归档会话。',
@@ -182,6 +190,7 @@ window.__ModuleLoader__.load({
     const css = `
 .dshCleanArchived-page { display: flex; flex-direction: column; gap: 12px; width: 100%; max-width: 720px; min-width: 0; color: var(--dsw-alias-label-primary); container: dshCleanArchived / inline-size; }
 .dshCleanArchived-page > .dshCleanArchived-page { margin-top: 8px; }
+.dshCleanArchived-header { display: flex; flex-direction: column; gap: 4px; }
 .dshCleanArchived-title { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; }
 .dshCleanArchived-title:focus { outline: none; }
 .dshCleanArchived-subtitle { margin: 0; font-size: 14px; line-height: 22px; font-weight: 500; }
@@ -263,6 +272,12 @@ window.__ModuleLoader__.load({
       return `${(bytes / 1024 / 1024).toFixed(1)} MB`
     }
 
+    function storageName(t, format) {
+      if (format === 'jsonl') return 'JSONL'
+      if (format === 'sqlite') return 'SQLite'
+      return t('storageUnknown')
+    }
+
     function errorMessage(t, error) {
       const code = error instanceof RouteError ? error.code : undefined
       if (code !== undefined && KNOWN_ERRORS.has(code)) {
@@ -290,7 +305,7 @@ window.__ModuleLoader__.load({
         h('code', { className: 'dshCleanArchived-path' }, path))
     }
 
-    function ArchivedRow({ t, item, title, blank, busyKind, locked, orphanGroup, formatDate, details, onDelete, onUnarchive }) {
+    function ArchivedRow({ t, item, title, blank, busyKind, locked, orphanGroup, formatDate, details, storageNoticeId, onDelete, onUnarchive }) {
       const [confirming, setConfirming] = React.useState(false)
       const [error, setError] = React.useState(null)
       const deleteButton = React.useRef(null)
@@ -300,8 +315,11 @@ window.__ModuleLoader__.load({
       }, [item.sessionId])
       const busy = busyKind !== null || locked
       const blocked = item.deleteBlocked !== undefined
+      const storageBlocked = item.deleteBlocked === 'unsupported-storage' && storageNoticeId !== undefined
+      const warnOnRow = !storageBlocked && (item.live || blocked)
       const retrying = item.transactionId !== undefined
       const meta = []
+      if (item.storageFormat !== undefined) meta.push(h('span', { key: 'storage' }, t('storageFormat', { format: storageName(t, item.storageFormat) })))
       if (typeof item.createdAt === 'number') meta.push(h('span', { key: 'at' }, t('created', { date: formatDate(item.createdAt) })))
       if (item.sizeBytes !== undefined) meta.push(h('span', { key: 'size' }, formatBytes(item.sizeBytes)))
       if (item.subagentCount > 0) {
@@ -346,10 +364,10 @@ window.__ModuleLoader__.load({
             h('button', {
               ref: deleteButton,
               type: 'button', className: 'dshCleanArchived-button dshCleanArchived-danger', disabled: busy || item.live || blocked,
-              'aria-describedby': item.live || blocked ? ids.note : undefined,
+              'aria-describedby': storageBlocked ? storageNoticeId : warnOnRow ? ids.note : undefined,
               onClick: () => { setError(null); setConfirming(true) },
             }, t(busyKind === 'delete' ? 'deleting' : retrying ? 'retryCleanup' : 'delete')))),
-        (item.live || blocked) && h('div', { className: 'dshCleanArchived-caution', id: ids.note },
+        warnOnRow && h('div', { className: 'dshCleanArchived-caution', id: ids.note },
           h(WarningIcon), h('div', { className: 'dshCleanArchived-cautionBody' }, h('p', null,
             t(!blocked ? 'inUse' : item.deleteBlocked === 'subagent' ? 'subagentNote' : `error.${item.deleteBlocked}`)))),
         confirming && h('div', {
@@ -453,7 +471,8 @@ window.__ModuleLoader__.load({
         loadArchived(controller.signal).then(
           body => {
             if (controller.signal.aborted) return
-            setState({ phase: 'ready', loaded: true, items: body.items ?? [], blank: body.blank ?? [], orphans: body.orphans ?? [], pending: body.pending ?? [], error: null })
+            setState({ phase: 'ready', loaded: true, storage: body.storage, items: body.items ?? [],
+              blank: body.blank ?? [], orphans: body.orphans ?? [], pending: body.pending ?? [], error: null })
           },
           (reason) => {
             if (controller.signal.aborted) return
@@ -536,13 +555,15 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const storage = state.phase === 'ready' ? state.storage : undefined
+      const storageNoticeId = storage?.canDelete === false ? 'dshCleanArchived-storage-read-only' : undefined
       const rowsOf = (items, label, unarchive, orphanGroup = false) => h('ul', { className: 'dshCleanArchived-card', 'aria-label': label },
         items.map(item => h(ArchivedRow, {
           key: item.sessionId, t, item, title: titleOf(item), formatDate,
           blank: summaries?.[item.sessionId]?.blank === true,
           busyKind: busy?.id === item.sessionId ? busy.kind : null,
           locked: bulk !== null || (busy !== null && busy.id !== item.sessionId),
-          orphanGroup,
+          orphanGroup, storageNoticeId,
           onDelete, onUnarchive: unarchive,
         })))
 
@@ -598,8 +619,10 @@ window.__ModuleLoader__.load({
           h('ul', { className: 'dshCleanArchived-card', 'aria-label': t('pendingTitle') }, recoveryRows))
       return h('section', { className: 'dshCleanArchived-page', 'aria-label': t('title') },
         h('style', null, css),
-        h('h2', { className: 'dshCleanArchived-title', ref: heading, tabIndex: -1 }, t('title')),
-        h('p', { className: 'dshCleanArchived-intro' }, t('intro')),
+        h('div', { className: 'dshCleanArchived-header' },
+          h('h2', { className: 'dshCleanArchived-title', ref: heading, tabIndex: -1 }, t('title')),
+          storage !== undefined && h('p', { className: 'dshCleanArchived-meta' }, t('storageBackend', { format: storageName(t, storage.backend) }))),
+        h('p', { className: 'dshCleanArchived-intro', id: storageNoticeId }, t(storageNoticeId === undefined ? 'intro' : 'storageReadOnly')),
         notice !== null && h('div', { className: 'dshCleanArchived-caution', role: 'status' },
           h(WarningIcon),
           h('div', { className: 'dshCleanArchived-cautionBody' },

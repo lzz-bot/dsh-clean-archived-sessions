@@ -68,6 +68,23 @@ test('the cleanup entry renders the shared archive icon at the size set by Setti
   assert.equal(graphic.props.size, 16)
 })
 
+test('shows the active storage and the record format with one reason for disabled deletion', () => {
+  const storage = { backend: 'sqlite', canDelete: false }
+  const items = [{ sessionId: 'legacy', storageFormat: 'jsonl', deleteBlocked: 'unsupported-storage' }]
+  const { t, page, render } = mount(initial({ storage, items }), 'zh')
+  const pageElements = [...elements(page)]
+  assert.ok(pageElements.some(node => node.children.includes(t('storageBackend', { format: 'SQLite' }))))
+  const notice = pageElements.find(node => node.children.includes(t('storageReadOnly')))
+  assert.ok(notice.props.id)
+  const row = pageElements.find(node => node.type.name === 'ArchivedRow')
+  const view = render(row.type, row.props)
+  assert.ok([...elements(view)].some(node => node.children.includes(t('storageFormat', { format: 'JSONL' }))))
+  const deleteButton = button(view, t('delete'))
+  assert.equal(deleteButton.props.disabled, true)
+  assert.equal(deleteButton.props['aria-describedby'], notice.props.id)
+  assert.ok(![...elements(view)].some(node => node.children.includes(t('error.unsupported-storage'))))
+})
+
 test('a pending bulk confirmation cannot submit while busy or for a changed candidate set', () => {
   const items = [{ sessionId: 'first', live: false }, { sessionId: 'second', live: false }]
   const { t, page, render } = mount(initial({ items }))

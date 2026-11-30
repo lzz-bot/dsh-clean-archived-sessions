@@ -11,7 +11,7 @@ const roots = []
 after(async () => { await Promise.all(roots.map(root => rm(root, { recursive: true, force: true }))) })
 
 /** Build a temporary DSH home plus mocked services, and apply the plugin to it. */
-async function setup({ cache = {}, schedules = [], config = () => ({}) } = {}) {
+async function setup({ cache = {}, schedules = [], config = () => ({}), configure } = {}) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'clean-archived-sessions-')))
   roots.push(home)
   const sessionsRoot = join(home, 'sessions')
@@ -129,6 +129,7 @@ async function setup({ cache = {}, schedules = [], config = () => ({}) } = {}) {
     },
     logger: { debug() {}, info() {}, warn() {} },
   }
+  configure?.(ctx)
   const start = () => apply(ctx, config(home))
   start()
 
@@ -178,9 +179,11 @@ test('exports and routes', () => {
 test('lists archived, empty, and orphaned sessions only', async () => {
   const { status, payload } = await env.call('/clean-archived-sessions/list', 'GET')
   assert.equal(status, 200)
+  assert.deepEqual(payload.storage, { backend: 'jsonl', canDelete: true })
   assert.deepEqual(payload.items.map(item => item.sessionId), ['archivedRoot', 'busy'])
   const [root] = payload.items
   assert.equal(root.subagentCount, 1)
+  assert.equal(root.storageFormat, 'jsonl')
   assert.equal(root.title, 'Cached title')
   assert.equal(root.preview, 'first prompt')
   assert.equal(root.turnCount, 1)
@@ -193,6 +196,37 @@ test('lists archived, empty, and orphaned sessions only', async () => {
   assert.ok(!JSON.stringify(payload).includes('ungroupedUsed'))
   // A cached `blank: false` skips reading the log.
   assert.ok(!env.calls.some(([kind, id]) => kind === 'open' && id === 'normal'))
+})
+
+test('labels native and legacy sessions on SQLite and keeps listing from importing logs', async () => {
+  const fixture = await setup({ configure(ctx) {
+    const jsonl = { ...ctx.sessionPersistence, identity: Symbol('legacy') }
+    const sqlite = {
+      identity: Symbol('active'),
+      list: async () => (await jsonl.list()).map(entry => entry.header.id === 'archivedRoot'
+        ? { header: entry.header, eventCount: 1 }
+        : entry),
+      open: () => assert.fail('Listing in SQLite must not open legacy logs'),
+    }
+    ctx.sessionPersistence = sqlite
+    ctx.reflect = { store: {
+      [Symbol('legacy')]: { name: 'sessionPersistence', value: jsonl,
+        ctx: { fiber: { name: 'session-persistence-jsonl-service' } } },
+      [Symbol('active')]: { name: 'sessionPersistence', value: sqlite,
+        ctx: { fiber: { name: 'session-persistence-sqlite-service' } } },
+    } }
+  } })
+  const { status, payload } = await fixture.list()
+  assert.equal(status, 200)
+  assert.deepEqual(payload.storage, { backend: 'sqlite', canDelete: false })
+  assert.deepEqual(payload.items.map(item => [item.storageFormat, item.deleteBlocked, item.sizeBytes]), [
+    ['sqlite', 'unsupported-storage', undefined], ['jsonl', 'unsupported-storage', 1],
+  ])
+  assert.deepEqual(payload.blank, [])
+  assert.deepEqual(payload.orphans, [])
+  assert.equal((await fixture.remove('archivedRoot')).payload.code, 'unsupported-storage')
+  assert.equal(await fixture.exists('archivedRoot'), true)
+  assert.deepEqual(fixture.state.archived, ['archivedRoot', 'busy'])
 })
 
 test('refuses non-owners and sessions outside the deletable groups', async () => {
