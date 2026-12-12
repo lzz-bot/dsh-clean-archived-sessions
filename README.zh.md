@@ -43,7 +43,7 @@
 
 ## 运行要求
 
-- DeepSeek Harness `^0.2.3-alpha.2`（见 `engines.dsh`）。DSH 的插件接口尚未稳定，升级到 0.3 后需要重新确认。
+- DeepSeek Harness `^0.2.3-alpha.2` 或 `^0.3.0-alpha.1`（见 `engines.dsh`），已在 `0.2.3-alpha.2` 至 `0.3.0-alpha.1` 验证。DSH 的插件接口尚未稳定，升级到更新的 minor 线后需要重新确认。
 - Web 或桌面版 profile（需要 `webServer`、`workspaceRegistry`、`sessionPersistence`）。缺少这些服务时，插件不会启用。
 - 永久删除需要默认的 JSONL 会话后端。使用 SQLite 等其他后端时，页面读取存储元数据来列出已归档会话，跳过空会话与孤立会话扫描，避免打开页面时触发旧 JSONL 会话导入。
 

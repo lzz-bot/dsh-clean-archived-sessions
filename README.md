@@ -43,7 +43,7 @@ When a deletion needs attention, the recovery section appears above the session 
 
 ## Requirements
 
-- DeepSeek Harness `^0.2.3-alpha.2` (`engines.dsh`). DSH plugin APIs are pre-stable; recheck after upgrading to 0.3.
+- DeepSeek Harness `^0.2.3-alpha.2` or `^0.3.0-alpha.1` (`engines.dsh`), verified with 0.2.3-alpha.2 through 0.3.0-alpha.1. DSH plugin APIs are pre-stable; recheck after upgrading to a newer minor line.
 - A Web or Desktop profile (`webServer`, `workspaceRegistry`, `sessionPersistence`). In a profile without them the plugin stays inactive.
 - Permanent deletion requires the shipped JSONL session backend. With SQLite or another unsupported backend, the page lists archived sessions using storage metadata. It skips empty and orphan scans so opening the page cannot trigger a legacy JSONL import.
 

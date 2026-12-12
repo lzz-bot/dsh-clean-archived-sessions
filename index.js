@@ -225,6 +225,10 @@ export function apply(ctx, rawConfig) {
    */
   function cachedValues(header, keys = CACHED_KEYS) {
     try {
+      const projections = ctx.get('sessionProjections')
+      if (typeof projections?.getProjectionsFromCache === 'function') {
+        return projections.getProjectionsFromCache(header, keys)?.values
+      }
       return ctx.get('sessionProjectionCache')?.cachedSnapshot(header, keys)?.values
     } catch (error) {
       ctx.logger.debug('clean-archived-sessions: cached projections of %s unavailable: %s', header.id, errorText(error))
@@ -324,6 +328,12 @@ export function apply(ctx, rawConfig) {
   /** Title of an earlier Session format's cache row, a zero-I/O fallback the session list also uses. */
   function cachedPredecessorTitle(header) {
     try {
+      const projections = ctx.get('sessionProjections')
+      if (typeof projections?.getProjectionsFromCache === 'function') {
+        const current = projections.getProjectionsFromCache(header, ['title'])?.values?.title?.title
+        if (current !== undefined) return current
+        return projections.getProjectionsFromCache(header, ['title'], { acceptLowerFormatVersion: true })?.values?.title?.title
+      }
       return ctx.get('sessionProjectionCache')?.cachedPredecessorTitle?.(header)?.values?.title?.title
     } catch (error) {
       ctx.logger.debug('clean-archived-sessions: predecessor title of %s unavailable: %s', header.id, errorText(error))
